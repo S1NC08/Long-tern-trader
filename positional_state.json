@@ -1,0 +1,75 @@
+{
+  "starting_capital": 100000.0,
+  "cash": 8462.42,
+  "last_processed_date": "2026-12-18",
+  "last_rebalance_ym": "2026-12",
+  "cumulative_costs_inr": 91.47,
+  "cumulative_cash_yield_inr": 23.13,
+  "cumulative_est_tax_inr": 0.0,
+  "pending_stop_exits": [],
+  "positions": {
+    "PAYTM.NS": {
+      "shares": 7.227104213536693,
+      "avg_cost": 1660.800048828125,
+      "peak_close": 1680.0,
+      "last_close": 1680.0,
+      "entry_date": "2026-12-18"
+    },
+    "DIVISLAB.NS": {
+      "shares": 0.9384499633094361,
+      "avg_cost": 12790.0,
+      "peak_close": 12790.0,
+      "last_close": 12655.0,
+      "entry_date": "2026-12-18"
+    },
+    "SONACOMS.NS": {
+      "shares": 11.10583641925867,
+      "avg_cost": 1005.0,
+      "peak_close": 1005.0,
+      "last_close": 984.2000122070312,
+      "entry_date": "2026-12-18"
+    },
+    "ETERNAL.NS": {
+      "shares": 25.36580003789812,
+      "avg_cost": 411.95001220703125,
+      "peak_close": 411.95001220703125,
+      "last_close": 410.25,
+      "entry_date": "2026-12-18"
+    },
+    "COFORGE.NS": {
+      "shares": 4.6750775491019585,
+      "avg_cost": 2280.0,
+      "peak_close": 2330.0,
+      "last_close": 2330.0,
+      "entry_date": "2026-12-18"
+    },
+    "BOSCHLTD.NS": {
+      "shares": 0.17974061169881278,
+      "avg_cost": 58150.0,
+      "peak_close": 59100.0,
+      "last_close": 59100.0,
+      "entry_date": "2026-12-18"
+    },
+    "DLF.NS": {
+      "shares": 10.428018998410305,
+      "avg_cost": 807.4500122070312,
+      "peak_close": 807.4500122070312,
+      "last_close": 793.0,
+      "entry_date": "2026-12-18"
+    },
+    "KOTAKBANK.NS": {
+      "shares": 14.925436632906509,
+      "avg_cost": 521.0,
+      "peak_close": 521.0,
+      "last_close": 520.8499755859375,
+      "entry_date": "2026-12-18"
+    },
+    "INDHOTEL.NS": {
+      "shares": 9.495027121433715,
+      "avg_cost": 900.0,
+      "peak_close": 904.7000122070312,
+      "last_close": 904.7000122070312,
+      "entry_date": "2026-12-18"
+    }
+  }
+}

@@ -19,6 +19,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 
 CONFIG: Dict[str, Any] = {
     "INITIAL_CAPITAL": 100_000.0,
+    "USE_WHOLE_SHARES": True,           # Set False for fractional-share tracking
     "TOP_N_ENTRY": 10,
     "HOLD_RANK_BUFFER": 25,
     "MAX_SINGLE_WEIGHT": 0.12,
@@ -119,7 +120,7 @@ def notify_discord(title: str, body: str) -> None:
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", "User-Agent": "PositionalPaperBot/1.0"},
+            headers={"Content-Type": "application/json", "User-Agent": "PositionalPaperBot/1.1"},
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
@@ -132,14 +133,16 @@ def normalize_ohlcv(df: pd.DataFrame, ticker: str) -> Optional[pd.DataFrame]:
     if df is None or df.empty:
         return None
     if isinstance(df.columns, pd.MultiIndex):
-        lvl0 = set(str(x) for x in df.columns.get_level_values(0))
-        lvl1 = set(str(x) for x in df.columns.get_level_values(1))
+        lvl0 = {str(x) for x in df.columns.get_level_values(0)}
+        lvl1 = {str(x) for x in df.columns.get_level_values(1)}
         if ticker in lvl0:
             sub = df[ticker].copy()
         elif ticker in lvl1:
             sub = df.xs(ticker, axis=1, level=1).copy()
-        else:
+        elif "Close" in lvl0:
             sub = df.droplevel(1, axis=1).copy()
+        else:
+            sub = df.droplevel(0, axis=1).copy()
     else:
         sub = df.copy()
 
@@ -277,48 +280,63 @@ def append_ledger(path: str, row: Dict[str, Any]) -> None:
         writer.writerow(row)
 
 
-def compute_capped_inv_vol_weights(scores: List[Tuple[str, float]], cap: float) -> Dict[str, float]:
-    if not scores:
+def apply_split_guard(sym: str, lot: Lot, new_px: float, thresh: float) -> None:
+    if lot.last_close > 0 and new_px > 0:
+        ratio = new_px / lot.last_close
+        if abs(ratio - 1.0) > thresh:
+            lot.shares /= ratio
+            lot.avg_cost *= ratio
+            lot.peak_close *= ratio
+            log(f"SPLIT_GUARD {sym} ratio={ratio:.3f}")
+
+
+def compute_capped_inv_vol_weights(
+    vols: Dict[str, float],
+    gross_target: float,
+    cap: float,
+) -> Dict[str, float]:
+    """Allocate proportionally to 1 / ann_vol_60d with strict per-stock cap."""
+    inv_vols = {
+        sym: 1.0 / max(vol, 1e-6)
+        for sym, vol in vols.items()
+        if np.isfinite(vol) and vol > 0.0
+    }
+    if not inv_vols or gross_target <= 0.0:
         return {}
-    inv_vols = {sym: max(vol, 1e-6) for sym, vol in scores}
+
+    budget = min(gross_target, len(inv_vols) * cap)
     remaining = list(inv_vols.keys())
     weights: Dict[str, float] = {}
-    budget = 1.0
 
-    while remaining and budget > 1e-9:
+    while remaining and budget > 1e-12:
         total_iv = sum(inv_vols[s] for s in remaining)
-        if total_iv <= 0:
+        if total_iv <= 0.0:
             break
-        capped_any = False
-        next_rem = []
-        for s in remaining:
-            w = budget * (inv_vols[s] / total_iv)
-            if w > cap:
-                weights[s] = cap
-                budget -= cap
-                capped_any = True
-            else:
-                next_rem.append(s)
-        if not capped_any:
-            for s in remaining:
-                weights[s] = budget * (inv_vols[s] / total_iv)
+        provisional = {s: budget * (inv_vols[s] / total_iv) for s in remaining}
+        over_cap = [s for s, w in provisional.items() if w > cap + 1e-12]
+        if not over_cap:
+            weights.update(provisional)
             break
-        remaining = next_rem
+        for s in over_cap:
+            weights[s] = cap
+            budget -= cap
+            remaining.remove(s)
+
     return weights
 
 
 def rank_universe(
     data: Dict[str, pd.DataFrame],
     signal_date: pd.Timestamp,
-) -> Tuple[List[Tuple[str, float, float]], Dict[str, float]]:
+) -> Tuple[List[Tuple[str, float, float, float]], Dict[str, int]]:
+    """Return sorted list of (sym, mom_score, ann_vol_60d, signal_close) and rank map."""
     thresh = CONFIG["ANOMALY_RETURN_THRESHOLD"]
     mom_lb = CONFIG["MOM_LOOKBACK_DAYS"]
     vol_win = CONFIG["VOL_WINDOW_DAYS"]
     sma_win = CONFIG["SMA_WINDOW"]
     min_adtv = CONFIG["MIN_ADTV_INR"]
 
-    ranked: List[Tuple[str, float, float]] = []
-    ranks: Dict[str, float] = {}
+    ranked: List[Tuple[str, float, float, float]] = []
 
     for sym, df in data.items():
         sliced = df.loc[:signal_date]
@@ -328,37 +346,86 @@ def rank_universe(
             continue
 
         close = sliced["Close"]
-        vol = sliced["Volume"]
+        vol = sliced["Volume"].fillna(0.0).clip(lower=0.0)
+        last_close = float(close.iloc[-1])
+
         sma_200 = close.rolling(sma_win).mean().iloc[-1]
-        if pd.isna(sma_200) or close.iloc[-1] < sma_200:
+        if pd.isna(sma_200) or last_close < float(sma_200):
             continue
 
         adtv = (close * vol).rolling(CONFIG["ADTV_WINDOW"], min_periods=CONFIG["ADTV_MIN_PERIODS"]).mean().iloc[-1]
-        if pd.isna(adtv) or adtv < min_adtv:
+        if pd.isna(adtv) or float(adtv) < min_adtv:
             continue
 
         ret = close.pct_change()
+        if len(ret) <= mom_lb:
+            continue
+        if pd.notna(ret.iloc[-1]) and abs(float(ret.iloc[-1])) > thresh:
+            continue
+
         clean_ret = ret.where(ret.abs() <= thresh)
-        if len(close) <= mom_lb:
+        clean_6m = clean_ret.iloc[-mom_lb:].dropna()
+        clean_60d = clean_ret.iloc[-vol_win:].dropna()
+        if len(clean_6m) < int(mom_lb * 0.8) or len(clean_60d) < int(vol_win * 0.8):
             continue
 
-        mom_ret = np.expm1(np.log1p(clean_ret.iloc[-mom_lb:]).sum())
-        vol_slice = clean_ret.iloc[-vol_win:].dropna()
-        if len(vol_slice) < 20:
+        mom_ret = float(np.expm1(np.log1p(clean_6m.clip(lower=-0.99)).sum()))
+        ann_vol_6m = float(clean_6m.std(ddof=1) * math.sqrt(252.0))
+        ann_vol_60d = float(clean_60d.std(ddof=1) * math.sqrt(252.0))
+        if ann_vol_6m <= 1e-6 or ann_vol_60d <= 1e-6 or not np.isfinite(mom_ret):
             continue
 
-        ann_vol = float(vol_slice.std(ddof=1) * math.sqrt(252.0))
-        if ann_vol <= 1e-6 or pd.isna(mom_ret):
-            continue
-
-        score = float(mom_ret / ann_vol)
-        if score > 0:
-            ranked.append((sym, score, ann_vol))
+        score = mom_ret / ann_vol_6m
+        if np.isfinite(score) and score > 0.0:
+            ranked.append((sym, score, ann_vol_60d, last_close))
 
     ranked.sort(key=lambda x: x[1], reverse=True)
-    for idx, (sym, _, _) in enumerate(ranked, start=1):
-        ranks[sym] = float(idx)
+    ranks = {sym: idx for idx, (sym, _, _, _) in enumerate(ranked, start=1)}
     return ranked, ranks
+
+
+def record_sale(
+    state: Dict[str, Any],
+    date_str: str,
+    latest_dt: pd.Timestamp,
+    action: str,
+    sym: str,
+    shares_sold: float,
+    exec_px: float,
+    lot: Lot,
+    cost_rate: float,
+    reason: str,
+) -> float:
+    notional = shares_sold * exec_px
+    sell_cost = notional * cost_rate
+    net_proceeds = notional - sell_cost
+    cost_basis = shares_sold * lot.avg_cost
+    realized_pnl = net_proceeds - cost_basis
+
+    holding_days = max(0, (latest_dt - pd.Timestamp(lot.entry_date)).days)
+    bucket = "LTCG_12.5PCT" if holding_days >= 365 else "STCG_20PCT"
+    tax_rate = 0.125 if holding_days >= 365 else 0.20
+    est_tax = max(0.0, realized_pnl) * tax_rate
+
+    state["cumulative_costs_inr"] = round(state["cumulative_costs_inr"] + sell_cost, 2)
+    state["cumulative_est_tax_inr"] = round(state["cumulative_est_tax_inr"] + est_tax, 2)
+
+    append_ledger(CONFIG["LEDGER_FILE"], {
+        "date": date_str,
+        "action": action,
+        "ticker": sym,
+        "shares": round(shares_sold, 4),
+        "price": round(exec_px, 2),
+        "notional_inr": round(notional, 2),
+        "cost_inr": round(sell_cost, 2),
+        "entry_date": lot.entry_date,
+        "holding_days": holding_days,
+        "realized_pnl_inr": round(realized_pnl, 2),
+        "tax_bucket": bucket,
+        "est_tax_inr": round(est_tax, 2),
+        "reason": reason,
+    })
+    return net_proceeds
 
 
 def main() -> None:
@@ -381,12 +448,14 @@ def main() -> None:
     cash = float(state["cash"])
     thresh = CONFIG["ANOMALY_RETURN_THRESHOLD"]
     cost_rate = CONFIG["ONE_WAY_COST_PCT"]
+    whole_shares = bool(CONFIG["USE_WHOLE_SHARES"])
 
-    # Phase 0: LiquidBeES overnight cash yield
-    daily_rf = (1.0 + CONFIG["RISK_FREE_RATE"]) ** (1.0 / 252.0) - 1.0
-    cash_yield = cash * daily_rf
-    cash += cash_yield
-    state["cumulative_cash_yield_inr"] = round(state["cumulative_cash_yield_inr"] + cash_yield, 2)
+    # Phase 0: LiquidBeES overnight cash yield (only after initial Day 1 setup)
+    if state["last_processed_date"]:
+        daily_rf = (1.0 + CONFIG["RISK_FREE_RATE"]) ** (1.0 / 252.0) - 1.0
+        cash_yield = cash * daily_rf
+        cash += cash_yield
+        state["cumulative_cash_yield_inr"] = round(state["cumulative_cash_yield_inr"] + cash_yield, 2)
 
     # Phase 1: Execute pending trailing stops at today's Open
     pending_stops = list(state.get("pending_stop_exits", []))
@@ -398,34 +467,16 @@ def main() -> None:
             continue
         open_px = float(df.loc[latest_dt, "Open"])
         if open_px <= 0:
+            open_px = float(df.loc[latest_dt, "Close"])
+        if open_px <= 0:
             continue
-        notional = lot.shares * open_px
-        cost = notional * cost_rate
-        cash += notional - cost
-        state["cumulative_costs_inr"] = round(state["cumulative_costs_inr"] + cost, 2)
-        pnl = (open_px - lot.avg_cost) * lot.shares - cost
-        holding_days = max(1, (latest_dt - pd.Timestamp(lot.entry_date)).days)
-        bucket = "LTCG_12.5PCT" if holding_days >= 365 else "STCG_20PCT"
-        tax_rate = 0.125 if holding_days >= 365 else 0.20
-        est_tax = max(0.0, pnl) * tax_rate
-        state["cumulative_est_tax_inr"] = round(state["cumulative_est_tax_inr"] + est_tax, 2)
+        apply_split_guard(sym, lot, open_px, thresh)
+        cash += record_sale(
+            state, latest_str, latest_dt, "STOP_EXIT", sym,
+            lot.shares, open_px, lot, cost_rate, "TRAILING_STOP_OPEN",
+        )
         stopped_today.add(sym)
-        append_ledger(CONFIG["LEDGER_FILE"], {
-            "date": latest_str,
-            "action": "STOP_EXIT",
-            "ticker": sym,
-            "shares": round(lot.shares, 4),
-            "price": round(open_px, 2),
-            "notional_inr": round(notional, 2),
-            "cost_inr": round(cost, 2),
-            "entry_date": lot.entry_date,
-            "holding_days": holding_days,
-            "realized_pnl_inr": round(pnl, 2),
-            "tax_bucket": bucket,
-            "est_tax_inr": round(est_tax, 2),
-            "reason": "TRAILING_STOP_OPEN",
-        })
-        log(f"STOP_EXIT {sym} @ {open_px:.2f} | PnL INR {pnl:+.2f}")
+        log(f"STOP_EXIT {sym} @ {open_px:.2f}")
 
     # Phase 2: Monthly rebalance on first trading day of new month
     current_ym = latest_dt.strftime("%Y-%m")
@@ -435,147 +486,176 @@ def main() -> None:
             signal_date = prev_dates[-1]
             bench_slice = bench.loc[:signal_date]
             bench_sma = bench_slice["Close"].rolling(CONFIG["SMA_WINDOW"]).mean().iloc[-1]
-            bear_regime = bool(pd.notna(bench_sma) and bench_slice["Close"].iloc[-1] < bench_sma)
+            bear_regime = bool(pd.notna(bench_sma) and float(bench_slice["Close"].iloc[-1]) < float(bench_sma))
+            regime_scale = CONFIG["BEAR_EQUITY_SCALE"] if bear_regime else 1.0
 
             ranked, ranks = rank_universe(data, signal_date)
-            rank_map = {sym: (score, vol) for sym, score, vol in ranked}
+            rank_vol_map = {sym: vol60 for sym, _, vol60, _ in ranked}
+
+            # Mark existing positions to Open before calculating equity
+            for sym, lot in positions.items():
+                df = data.get(sym)
+                if df is not None and latest_dt in df.index:
+                    px = float(df.loc[latest_dt, "Open"])
+                    if px > 0:
+                        apply_split_guard(sym, lot, px, thresh)
+                        lot.last_close = px
+
+            est_open_equity = cash + sum(lot.shares * lot.last_close for lot in positions.values())
+            max_affordable_px = est_open_equity * CONFIG["MAX_SINGLE_WEIGHT"] * regime_scale
 
             retained: List[str] = []
             for sym in list(positions.keys()):
                 if sym in stopped_today:
                     continue
                 df = data.get(sym)
-                if df is None or signal_date not in df.index:
+                if df is None:
                     continue
                 s_slice = df.loc[:signal_date]
+                if len(s_slice) < CONFIG["SMA_WINDOW"]:
+                    continue
                 s_sma = s_slice["Close"].rolling(CONFIG["SMA_WINDOW"]).mean().iloc[-1]
-                r = ranks.get(sym, 999.0)
-                if pd.notna(s_sma) and s_slice["Close"].iloc[-1] >= s_sma and r <= CONFIG["HOLD_RANK_BUFFER"]:
+                r = ranks.get(sym, 999)
+                if pd.notna(s_sma) and float(s_slice["Close"].iloc[-1]) >= float(s_sma) and r <= CONFIG["HOLD_RANK_BUFFER"]:
                     retained.append(sym)
 
-            entries = [sym for sym, _, _ in ranked if sym not in retained and sym not in stopped_today][: CONFIG["TOP_N_ENTRY"]]
+            entries: List[str] = []
+            for sym, _, _, sig_close in ranked:
+                if len(retained) + len(entries) >= CONFIG["TOP_N_ENTRY"]:
+                    break
+                if sym in retained or sym in stopped_today:
+                    continue
+                if whole_shares and sig_close > max_affordable_px:
+                    log(f"SKIP_UNALLOCATABLE {sym} price={sig_close:.2f} > cap={max_affordable_px:.2f}")
+                    continue
+                entries.append(sym)
+
             selected = list(dict.fromkeys(retained + entries))
 
-            # Sell dropped holdings at Open
+            # 2a. Sell dropped holdings at Open
             for sym in list(positions.keys()):
                 if sym in selected:
                     continue
                 lot = positions.pop(sym)
                 df = data.get(sym)
-                if df is None or latest_dt not in df.index:
-                    continue
-                open_px = float(df.loc[latest_dt, "Open"])
+                open_px = float(df.loc[latest_dt, "Open"]) if (df is not None and latest_dt in df.index) else lot.last_close
                 if open_px <= 0:
-                    continue
-                notional = lot.shares * open_px
-                cost = notional * cost_rate
-                cash += notional - cost
-                state["cumulative_costs_inr"] = round(state["cumulative_costs_inr"] + cost, 2)
-                pnl = (open_px - lot.avg_cost) * lot.shares - cost
-                holding_days = max(1, (latest_dt - pd.Timestamp(lot.entry_date)).days)
-                bucket = "LTCG_12.5PCT" if holding_days >= 365 else "STCG_20PCT"
-                tax_rate = 0.125 if holding_days >= 365 else 0.20
-                est_tax = max(0.0, pnl) * tax_rate
-                state["cumulative_est_tax_inr"] = round(state["cumulative_est_tax_inr"] + est_tax, 2)
-                append_ledger(CONFIG["LEDGER_FILE"], {
-                    "date": latest_str,
-                    "action": "REBAL_SELL",
-                    "ticker": sym,
-                    "shares": round(lot.shares, 4),
-                    "price": round(open_px, 2),
-                    "notional_inr": round(notional, 2),
-                    "cost_inr": round(cost, 2),
-                    "entry_date": lot.entry_date,
-                    "holding_days": holding_days,
-                    "realized_pnl_inr": round(pnl, 2),
-                    "tax_bucket": bucket,
-                    "est_tax_inr": round(est_tax, 2),
-                    "reason": "DROPPED_RANK_OR_SMA",
-                })
+                    open_px = lot.last_close
+                cash += record_sale(
+                    state, latest_str, latest_dt, "REBAL_SELL", sym,
+                    lot.shares, open_px, lot, cost_rate, "DROPPED_RANK_OR_SMA",
+                )
 
-            # Compute target weights & equity at Open
-            open_equity = cash
-            for sym, lot in positions.items():
-                df = data.get(sym)
-                px = float(df.loc[latest_dt, "Open"]) if (df is not None and latest_dt in df.index) else lot.last_close
-                open_equity += lot.shares * px
+            open_equity = cash + sum(lot.shares * lot.last_close for lot in positions.values())
 
-            vol_pairs: List[Tuple[str, float]] = []
+            vol_map: Dict[str, float] = {}
             for sym in selected:
-                if sym in rank_map:
-                    vol_pairs.append((sym, rank_map[sym][1]))
+                if sym in rank_vol_map:
+                    vol_map[sym] = rank_vol_map[sym]
                 else:
                     df = data.get(sym)
                     if df is not None:
                         ret = df.loc[:signal_date, "Close"].pct_change()
                         clean_ret = ret.where(ret.abs() <= thresh).iloc[-CONFIG["VOL_WINDOW_DAYS"] :].dropna()
                         ann_vol = float(clean_ret.std(ddof=1) * math.sqrt(252.0)) if len(clean_ret) >= 20 else 0.25
-                        vol_pairs.append((sym, max(ann_vol, 1e-6)))
+                        vol_map[sym] = max(ann_vol, 1e-6)
 
-            weights = compute_capped_inv_vol_weights(vol_pairs, CONFIG["MAX_SINGLE_WEIGHT"])
-            regime_scale = CONFIG["BEAR_EQUITY_SCALE"] if bear_regime else 1.0
+            base_weights = compute_capped_inv_vol_weights(vol_map, 1.0, CONFIG["MAX_SINGLE_WEIGHT"])
+            weights = {sym: w * regime_scale for sym, w in base_weights.items()}
 
-            # Trim overweight, buy new / top-up underweight
+            # 2b. Pass 1: Trim overweight holdings first so freed cash funds new buys
+            for sym, w in weights.items():
+                lot = positions.get(sym)
+                if lot is None:
+                    continue
+                df = data.get(sym)
+                if df is None or latest_dt not in df.index:
+                    continue
+                open_px = float(df.loc[latest_dt, "Open"])
+                if open_px <= 0:
+                    continue
+                target_val = open_equity * w
+                cur_val = lot.shares * open_px
+                excess_val = cur_val - target_val
+                if excess_val <= 1e-6:
+                    continue
+                sell_shares = math.floor(excess_val / open_px) if whole_shares else (excess_val / open_px)
+                sell_shares = min(lot.shares, float(sell_shares))
+                if sell_shares <= 1e-6:
+                    continue
+                cash += record_sale(
+                    state, latest_str, latest_dt, "REBAL_TRIM", sym,
+                    sell_shares, open_px, lot, cost_rate, "WEIGHT_CAP_TRIM",
+                )
+                lot.shares -= sell_shares
+                if lot.shares <= 1e-6:
+                    positions.pop(sym, None)
+
+            # 2c. Pass 2: Buy new entries and top up underweight holdings
             for sym, w in weights.items():
                 df = data.get(sym)
                 if df is None or latest_dt not in df.index:
                     continue
                 open_px = float(df.loc[latest_dt, "Open"])
-                prev_close = float(df.loc[signal_date, "Close"]) if signal_date in df.index else open_px
-                if open_px <= 0 or prev_close <= 0:
+                if open_px <= 0:
                     continue
-                gap = (open_px - prev_close) / prev_close
-                if sym not in positions and abs(gap) > thresh:
-                    log(f"SKIP_GAP_ENTRY {sym} gap={gap*100:+.1f}%")
-                    continue
+                if sym not in positions and signal_date in df.index:
+                    prev_close = float(df.loc[signal_date, "Close"])
+                    if prev_close > 0:
+                        gap = (open_px - prev_close) / prev_close
+                        if abs(gap) > thresh:
+                            log(f"SKIP_GAP_ENTRY {sym} gap={gap*100:+.1f}%")
+                            continue
 
-                target_val = open_equity * w * regime_scale
+                target_val = open_equity * w
                 lot = positions.get(sym)
                 cur_val = (lot.shares * open_px) if lot else 0.0
-                diff = target_val - cur_val
+                desired_buy = max(0.0, target_val - cur_val)
+                max_buy = cash / (1.0 + cost_rate)
+                buy_val = min(desired_buy, max_buy)
 
-                if diff < 0 and lot is not None:
-                    sell_shares = min(lot.shares, abs(diff) / open_px)
-                    notional = sell_shares * open_px
-                    cost = notional * cost_rate
-                    cash += notional - cost
-                    state["cumulative_costs_inr"] = round(state["cumulative_costs_inr"] + cost, 2)
-                    lot.shares -= sell_shares
-                    if lot.shares <= 1e-6:
-                        positions.pop(sym, None)
-                elif diff > 0:
-                    cost = diff * cost_rate
-                    if cash >= diff + cost:
-                        buy_shares = diff / open_px
-                        cash -= diff + cost
-                        state["cumulative_costs_inr"] = round(state["cumulative_costs_inr"] + cost, 2)
-                        if lot is None:
-                            positions[sym] = Lot(
-                                shares=buy_shares,
-                                avg_cost=open_px,
-                                peak_close=open_px,
-                                last_close=open_px,
-                                entry_date=latest_str,
-                            )
-                        else:
-                            new_shares = lot.shares + buy_shares
-                            lot.avg_cost = ((lot.shares * lot.avg_cost) + (buy_shares * open_px)) / new_shares
-                            lot.shares = new_shares
-                        append_ledger(CONFIG["LEDGER_FILE"], {
-                            "date": latest_str,
-                            "action": "BUY_REBAL",
-                            "ticker": sym,
-                            "shares": round(buy_shares, 4),
-                            "price": round(open_px, 2),
-                            "notional_inr": round(diff, 2),
-                            "cost_inr": round(cost, 2),
-                            "entry_date": latest_str,
-                            "holding_days": 0,
-                            "realized_pnl_inr": 0.0,
-                            "tax_bucket": "",
-                            "est_tax_inr": 0.0,
-                            "reason": "BEAR_50PCT" if bear_regime else "RANK_TARGET",
-                        })
+                buy_shares = float(math.floor(buy_val / open_px)) if whole_shares else (buy_val / open_px)
+                if buy_shares <= 1e-6:
+                    continue
+
+                actual_notional = buy_shares * open_px
+                buy_cost = actual_notional * cost_rate
+                if cash < actual_notional + buy_cost:
+                    continue
+
+                cash -= actual_notional + buy_cost
+                state["cumulative_costs_inr"] = round(state["cumulative_costs_inr"] + buy_cost, 2)
+                eff_buy_px = open_px * (1.0 + cost_rate)
+
+                if lot is None:
+                    positions[sym] = Lot(
+                        shares=buy_shares,
+                        avg_cost=eff_buy_px,
+                        peak_close=open_px,
+                        last_close=open_px,
+                        entry_date=latest_str,
+                    )
+                else:
+                    new_shares = lot.shares + buy_shares
+                    lot.avg_cost = ((lot.shares * lot.avg_cost) + (buy_shares * eff_buy_px)) / new_shares
+                    lot.shares = new_shares
+                    lot.last_close = open_px
+
+                append_ledger(CONFIG["LEDGER_FILE"], {
+                    "date": latest_str,
+                    "action": "BUY_REBAL",
+                    "ticker": sym,
+                    "shares": round(buy_shares, 4),
+                    "price": round(open_px, 2),
+                    "notional_inr": round(actual_notional, 2),
+                    "cost_inr": round(buy_cost, 2),
+                    "entry_date": latest_str,
+                    "holding_days": 0,
+                    "realized_pnl_inr": 0.0,
+                    "tax_bucket": "",
+                    "est_tax_inr": 0.0,
+                    "reason": "BEAR_50PCT" if bear_regime else "RANK_TARGET",
+                })
 
             state["last_rebalance_ym"] = current_ym
             log(f"Rebalanced {current_ym} | Bear={bear_regime} | Holdings={len(positions)}")
@@ -591,13 +671,7 @@ def main() -> None:
             equity += lot.shares * lot.last_close
             continue
         close_px = float(df.loc[latest_dt, "Close"])
-        if lot.last_close > 0:
-            ratio = close_px / lot.last_close
-            if abs(ratio - 1.0) > thresh:
-                lot.shares /= ratio
-                lot.avg_cost *= ratio
-                lot.peak_close *= ratio
-                log(f"SPLIT_GUARD {sym} ratio={ratio:.3f}")
+        apply_split_guard(sym, lot, close_px, thresh)
         lot.last_close = close_px
         lot.peak_close = max(lot.peak_close, close_px)
         val = lot.shares * close_px
@@ -605,7 +679,13 @@ def main() -> None:
         dd_from_peak = (close_px / lot.peak_close - 1.0) * 100.0
         if close_px <= lot.peak_close * (1.0 - CONFIG["TRAILING_STOP_PCT"]):
             next_pending_stops.append(sym)
-        table_rows.append([sym, round(lot.shares, 2), round(close_px, 2), round(val, 0), f"{dd_from_peak:+.1f}%"])
+        table_rows.append([
+            sym,
+            int(lot.shares) if whole_shares else round(lot.shares, 2),
+            round(close_px, 2),
+            round(val, 0),
+            f"{dd_from_peak:+.1f}%",
+        ])
 
     state["cash"] = round(cash, 2)
     state["last_processed_date"] = latest_str

@@ -1,8 +1,6 @@
 name: Positional Momentum Paper Bot
 
 on:
-  schedule:
-    - cron: '45 10 * * 1-5' # 16:15 IST (Mon-Fri)
   workflow_dispatch:
 
 permissions:

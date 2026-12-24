@@ -1,10 +1,10 @@
 {
   "starting_capital": 100000.0,
-  "cash": 2436.33,
-  "last_processed_date": "2026-12-23",
+  "cash": 2436.89,
+  "last_processed_date": "2026-12-24",
   "last_rebalance_ym": "2026-12",
   "cumulative_costs_inr": 97.47,
-  "cumulative_cash_yield_inr": 1.12,
+  "cumulative_cash_yield_inr": 1.68,
   "cumulative_est_tax_inr": 0.0,
   "pending_stop_exits": [],
   "positions": {
@@ -12,70 +12,70 @@
       "shares": 23.0,
       "avg_cost": 521.7212122192382,
       "peak_close": 522.0,
-      "last_close": 510.6000061035156,
+      "last_close": 510.0,
       "entry_date": "2026-12-21"
     },
     "SONACOMS.NS": {
       "shares": 9.0,
       "avg_cost": 989.9889999999999,
       "peak_close": 989.0,
-      "last_close": 978.7999877929688,
+      "last_close": 973.9500122070312,
       "entry_date": "2026-12-21"
     },
     "ETERNAL.NS": {
       "shares": 23.0,
       "avg_cost": 407.90749999999997,
       "peak_close": 410.5,
-      "last_close": 410.5,
+      "last_close": 407.1499938964844,
       "entry_date": "2026-12-21"
     },
     "COFORGE.NS": {
       "shares": 4.0,
       "avg_cost": 2317.3149999999996,
       "peak_close": 2315.0,
-      "last_close": 2288.0,
+      "last_close": 2180.0,
       "entry_date": "2026-12-21"
     },
     "PNB.NS": {
       "shares": 62.0,
       "avg_cost": 148.5083606109619,
       "peak_close": 148.36000061035156,
-      "last_close": 142.6199951171875,
+      "last_close": 142.49000549316406,
       "entry_date": "2026-12-21"
     },
     "INDHOTEL.NS": {
       "shares": 13.0,
       "avg_cost": 904.9039999999999,
       "peak_close": 904.0,
-      "last_close": 885.0,
+      "last_close": 880.0,
       "entry_date": "2026-12-21"
     },
     "PAYTM.NS": {
       "shares": 4.0,
       "avg_cost": 1673.1715,
       "peak_close": 1676.5,
-      "last_close": 1676.5,
+      "last_close": 1611.0,
       "entry_date": "2026-12-21"
     },
     "TECHM.NS": {
       "shares": 9.0,
       "avg_cost": 956.9059622192382,
       "peak_close": 955.9500122070312,
-      "last_close": 924.0999755859375,
+      "last_close": 890.7000122070312,
       "entry_date": "2026-12-21"
     },
     "ICICIBANK.NS": {
       "shares": 6.0,
       "avg_cost": 1642.7410755615233,
       "peak_close": 1641.0999755859375,
-      "last_close": 1632.0999755859375,
+      "last_close": 1630.0,
       "entry_date": "2026-12-21"
     },
     "DLF.NS": {
       "shares": 15.0,
       "avg_cost": 791.4406744384764,
       "peak_close": 791.0999755859375,
-      "last_close": 789.5999755859375,
+      "last_close": 779.2000122070312,
       "entry_date": "2026-12-21"
     }
   }
